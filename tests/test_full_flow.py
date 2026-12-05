@@ -1,5 +1,4 @@
 import json
-from pathlib import Path
 from unittest.mock import MagicMock
 import pytest
 import requests
@@ -14,6 +13,7 @@ from tests.test_context import (
     THREAT,
     THREAT_PROVENANCE,
 )
+from datetime import UTC
 
 def build_fake_review_record(decision="approve"):
     context = build_analysis_context(
@@ -98,14 +98,14 @@ def test_crash_between_github_and_marker(tmp_path, monkeypatch):
     key = exporter._idempotency_key(record)
     marker_path = exporter._marker_path(key)
     
-    # Monkeypatch write_text to simulate a crash exactly when the final marker is being written
-    original_write_text = Path.write_text
-    def failing_write_text(self, data, *args, **kwargs):
+    # Monkeypatch _atomic_write to simulate a crash exactly when the final marker is being written
+    original_atomic = GitHubIssueExporter._atomic_write
+    def failing_atomic_write(self, path, data, *args, **kwargs):
         if "github_issue_url" in data:
             raise OSError("Simulated crash writing final marker!")
-        return original_write_text(self, data, *args, **kwargs)
+        return original_atomic(self, path, data, *args, **kwargs)
         
-    monkeypatch.setattr(Path, "write_text", failing_write_text)
+    monkeypatch.setattr(GitHubIssueExporter, "_atomic_write", failing_atomic_write)
     
     with pytest.raises(OSError, match="Simulated crash"):
         exporter.export(record)
@@ -119,8 +119,8 @@ def test_crash_between_github_and_marker(tmp_path, monkeypatch):
     monkeypatch.undo()
     
     # Simulate time passing so it's considered stale
-    from datetime import datetime, timedelta, timezone
-    stale_time = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
+    from datetime import datetime, timedelta
+    stale_time = (datetime.now(UTC) - timedelta(seconds=600)).isoformat()
     marker_path.write_text(json.dumps({"status": "pending", "created_at": stale_time}))
     
     # Make session.get return the issue search hit to simulate that GitHub created the issue
