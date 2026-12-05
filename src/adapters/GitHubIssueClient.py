@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -80,7 +80,7 @@ class GitHubIssueClient:
         issue["provenance"] = {
             "source_type": "github_issue",
             "location": url,
-            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+            "retrieved_at": datetime.now(UTC).isoformat(),
             "content_hash": hashlib.sha256(
                 json.dumps(issue, sort_keys=True, ensure_ascii=False).encode("utf-8")
             ).hexdigest(),

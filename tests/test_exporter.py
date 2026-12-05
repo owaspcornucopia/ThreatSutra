@@ -3,7 +3,7 @@ import json
 import sys
 import pytest
 import requests
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from src.adapters.GitHubIssueExporter import GitHubIssueExporter, ExportLock, MARKER_SCHEMA_VERSION
 from src.validation import ValidationError
 
@@ -112,12 +112,12 @@ def test_revised_template_version_produces_same_idempotency_key(tmp_path):
 def test_pre_post_marker_recovers_immediately(tmp_path, monkeypatch):
     """A marker with phase 'pre_post' means the previous process definitely
     crashed before attempting POST. It immediately retries without searching."""
-    from datetime import datetime, timezone
+    from datetime import datetime
     monkeypatch.setenv("GITHUB_API", "fake-token")
     exporter = make_exporter(tmp_path, dry_run=False)
     key = exporter._idempotency_key(REVIEW_RECORD)
     marker_path = exporter._marker_path(key)
-    marker_path.write_text(f'{{"status": "pending", "phase": "pre_post", "created_at": "{datetime.now(timezone.utc).isoformat()}", "schema_version": "2"}}')
+    marker_path.write_text(f'{{"status": "pending", "phase": "pre_post", "created_at": "{datetime.now(UTC).isoformat()}", "schema_version": "2"}}')
     
     class MockSession:
         def post(self, *args, **kwargs):
@@ -136,12 +136,12 @@ def test_pre_post_marker_recovers_immediately(tmp_path, monkeypatch):
 def test_post_attempted_marker_reconciles(tmp_path, monkeypatch):
     """A marker with phase 'post_attempted' means a POST might have happened.
     It MUST search GitHub first to reconcile."""
-    from datetime import datetime, timezone
+    from datetime import datetime
     monkeypatch.setenv("GITHUB_API", "fake-token")
     exporter = make_exporter(tmp_path, dry_run=False)
     key = exporter._idempotency_key(REVIEW_RECORD)
     marker_path = exporter._marker_path(key)
-    marker_path.write_text(f'{{"status": "pending", "phase": "post_attempted", "created_at": "{datetime.now(timezone.utc).isoformat()}", "schema_version": "2"}}')
+    marker_path.write_text(f'{{"status": "pending", "phase": "post_attempted", "created_at": "{datetime.now(UTC).isoformat()}", "schema_version": "2"}}')
     
     class MockSession:
         def get(self, *args, **kwargs):
@@ -195,7 +195,7 @@ def test_export_with_stale_marker_zero_results_fails_closed(tmp_path, monkeypatc
     exporter = make_exporter(tmp_path, dry_run=False)
     key = exporter._idempotency_key(REVIEW_RECORD)
     marker_path = exporter._marker_path(key)
-    stale_time = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
+    stale_time = (datetime.now(UTC) - timedelta(seconds=600)).isoformat()
     original_content = f'{{"status": "pending", "created_at": "{stale_time}"}}'
     marker_path.write_text(original_content)
     original_bytes = marker_path.read_bytes()
@@ -371,12 +371,12 @@ def test_malformed_marker_before_recovery_does_not_crash(tmp_path):
 
 def test_search_failure_preserves_pending_marker(tmp_path, monkeypatch):
     """  if search fails with a network error, the pending marker must be preserved."""
-    from datetime import datetime, timezone, timedelta
+    from datetime import datetime, timedelta
     monkeypatch.setenv("GITHUB_API", "fake-token")
     exporter = make_exporter(tmp_path, dry_run=False)
     key = exporter._idempotency_key(REVIEW_RECORD)
     marker_path = exporter._marker_path(key)
-    stale_time = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
+    stale_time = (datetime.now(UTC) - timedelta(seconds=600)).isoformat()
     marker_path.write_text(f'{{"status": "pending", "created_at": "{stale_time}"}}')
 
     class MockSession:
@@ -399,7 +399,7 @@ def test_search_success_zero_results_preserves_stale_marker(tmp_path, monkeypatc
     exporter = make_exporter(tmp_path, dry_run=False)
     key = exporter._idempotency_key(REVIEW_RECORD)
     marker_path = exporter._marker_path(key)
-    stale_time = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
+    stale_time = (datetime.now(UTC) - timedelta(seconds=600)).isoformat()
     marker_path.write_text(f'{{"status": "pending", "created_at": "{stale_time}"}}')
     original_bytes = marker_path.read_bytes()
 
@@ -682,7 +682,7 @@ def test_interleaved_recovery_thread_safety(tmp_path):
     marker_path.write_text(json.dumps({
         "status": "pending",
         "phase": "pre_post",
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
         "schema_version": MARKER_SCHEMA_VERSION,
     }))
 
@@ -745,7 +745,7 @@ def test_interleaved_recovery_post_attempted_zero_results_fails_closed(tmp_path,
     marker_path.write_text(json.dumps({
         "status": "pending",
         "phase": "post_attempted",
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
         "schema_version": MARKER_SCHEMA_VERSION,
     }))
     original_bytes = marker_path.read_bytes()

@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from src.adapters.GitHubIssueClient import GitHubIssueClient
 from src.adapters.GitHubIssueExporter import GitHubIssueExporter
 from src.orchestrator import (
@@ -61,7 +61,7 @@ def save_output(context, artifact: dict, relevance, decision: str) -> str:
     project_root = os.path.dirname(os.path.dirname(__file__))
     output_dir = os.path.join(project_root, "outputs")
     os.makedirs(output_dir, exist_ok=True)
-    timestamp = datetime.now(timezone.utc).isoformat()
+    timestamp = datetime.now(UTC).isoformat()
     output_data = {
         "timestamp": timestamp,
         "decision": decision,
@@ -86,7 +86,7 @@ def save_output(context, artifact: dict, relevance, decision: str) -> str:
     
     import tempfile
     while True:
-        time_str = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+        time_str = datetime.now(UTC).strftime('%Y%m%dT%H%M%S.%fZ')
         unique_suffix = uuid.uuid4().hex[:8]
         filename = f"review_{time_str}_{unique_suffix}.json"
         output_path = os.path.join(output_dir, filename)

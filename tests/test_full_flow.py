@@ -13,6 +13,7 @@ from tests.test_context import (
     THREAT,
     THREAT_PROVENANCE,
 )
+from datetime import UTC
 
 def build_fake_review_record(decision="approve"):
     context = build_analysis_context(
@@ -118,8 +119,8 @@ def test_crash_between_github_and_marker(tmp_path, monkeypatch):
     monkeypatch.undo()
     
     # Simulate time passing so it's considered stale
-    from datetime import datetime, timedelta, timezone
-    stale_time = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
+    from datetime import datetime, timedelta
+    stale_time = (datetime.now(UTC) - timedelta(seconds=600)).isoformat()
     marker_path.write_text(json.dumps({"status": "pending", "created_at": stale_time}))
     
     # Make session.get return the issue search hit to simulate that GitHub created the issue

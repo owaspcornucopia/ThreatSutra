@@ -8,7 +8,7 @@ import logging
 import os
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 import portalocker
 import portalocker.exceptions
@@ -411,7 +411,7 @@ class GitHubIssueExporter:
                 pending_content = json.dumps({
                     "status": "pending",
                     "phase": "pre_post",
-                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "created_at": datetime.now(UTC).isoformat(),
                     "schema_version": MARKER_SCHEMA_VERSION,
                 })
                 self._atomic_write(marker_path, pending_content)
@@ -430,7 +430,7 @@ class GitHubIssueExporter:
             attempted_content = json.dumps({
                 "status": "pending",
                 "phase": "post_attempted",
-                "created_at": datetime.now(timezone.utc).isoformat(),
+                "created_at": datetime.now(UTC).isoformat(),
                 "schema_version": MARKER_SCHEMA_VERSION,
             })
             self._atomic_write(marker_path, attempted_content)
