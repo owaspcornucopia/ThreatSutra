@@ -99,12 +99,18 @@ def save_output(context, artifact: dict, relevance, decision: str) -> str:
             temp_path = None
             try:
                 temp_fd, temp_path = tempfile.mkstemp(dir=output_dir, prefix=".tmp_")
-                with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
+                try:
+                    f = os.fdopen(temp_fd, "w", encoding="utf-8")
+                except BaseException:
+                    # fd must be closed before we can remove on Windows
+                    os.close(temp_fd)
+                    raise
+                with f:
                     json.dump(output_data, f, indent=4, ensure_ascii=False)
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(temp_path, output_path)
-            except Exception:
+            except BaseException:
                 if temp_path is not None and os.path.exists(temp_path):
                     os.remove(temp_path)
                 if os.path.exists(output_path):
@@ -152,6 +158,23 @@ def review_artifact(context, artifact: dict, relevance, exporter: GitHubIssueExp
     elif result["status"] == "already_exported":
         print(f"\nAlready exported as {result['marker'].get('github_issue_url')}")
     elif result["status"] == "error_recoverable":
+        if result.get("reason") == "search_inconclusive":
+            repo_name = getattr(exporter, "repo", None)
+            repo_hint = repo_name if isinstance(repo_name, str) and repo_name else GITHUB_REPO
+            markers_dir = getattr(exporter, "markers_dir", None)
+            if isinstance(markers_dir, (str, os.PathLike)):
+                marker_hint = os.fspath(markers_dir)
+            else:
+                marker_hint = os.path.join("outputs", "export_markers")
+            print(
+                f"\n[ERROR] Export halted (search_inconclusive): GitHub search returned no match, "
+                f"which does not prove issue creation failed.\n"
+                f"Check https://github.com/{repo_hint}/issues for an existing issue matching this artifact.\n"
+                f"To resolve: if an issue exists, wait for search indexing and re-run; "
+                f"if no issue exists, delete the pending marker file in '{marker_hint}' before re-running.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         print(f"\n[RETRY] Export could not be completed: {result.get('reason', 'unknown')}. "
               f"The pending marker has been preserved — re-run to retry.")
     else:

@@ -187,6 +187,8 @@ Run the suite locally:
 python -m pytest -q --cov=src --cov-report=term-missing
 ```
 
+Cross-process lock stress tests default to 5 iterations; set `THREATSUTRA_STRESS_ITERATIONS=20` for a full stress run.
+
 ---
 
 ## Contributing

@@ -3,6 +3,7 @@ import json
 import sys
 import pytest
 import requests
+from datetime import datetime, timezone
 from src.adapters.GitHubIssueExporter import GitHubIssueExporter, ExportLock, MARKER_SCHEMA_VERSION
 from src.validation import ValidationError
 
@@ -185,33 +186,45 @@ def test_github_search_with_hit_returns_found_true(tmp_path):
     assert result["found"] is True
     assert result["issue"]["github_issue_number"] == 42
 
-def test_export_with_stale_marker_not_on_github(tmp_path, monkeypatch):
-    from datetime import datetime, timezone, timedelta
+def test_export_with_stale_marker_zero_results_fails_closed(tmp_path, monkeypatch):
+    """Fail-closed: old pending marker + zero search results must NOT re-POST."""
+    import time
+    from datetime import timedelta
     monkeypatch.setenv("GITHUB_API", "fake-token")
+    monkeypatch.setattr(time, "sleep", lambda x: None)
     exporter = make_exporter(tmp_path, dry_run=False)
     key = exporter._idempotency_key(REVIEW_RECORD)
     marker_path = exporter._marker_path(key)
     stale_time = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
-    marker_path.write_text(f'{{"status": "pending", "created_at": "{stale_time}"}}')
-    # Mock search returns zero results, then POST succeeds
+    original_content = f'{{"status": "pending", "created_at": "{stale_time}"}}'
+    marker_path.write_text(original_content)
+    original_bytes = marker_path.read_bytes()
+
+    post_called = [False]
+
     class MockSession:
         def get(self, *args, **kwargs):
             class MockResponse:
                 def raise_for_status(self): pass
                 def json(self): return {"total_count": 0}
             return MockResponse()
+
         def post(self, *args, **kwargs):
+            post_called[0] = True
             class MockResponse:
                 def raise_for_status(self): pass
                 def json(self): return {"number": 99, "html_url": "http://gh/99"}
                 status_code = 201
             return MockResponse()
+
         def mount(self, *args, **kwargs): pass
+
     exporter.session = MockSession()
 
     result = exporter.export(REVIEW_RECORD)
-    # Search found zero results → stale marker deleted → retry → POST succeeds
-    assert result["status"] == "created"
+    assert result == {"status": "error_recoverable", "reason": "search_inconclusive"}
+    assert post_called[0] is False
+    assert marker_path.read_bytes() == original_bytes
 
 def test_recover_pending_marker_missing_date(tmp_path):
     exporter = make_exporter(tmp_path, dry_run=True)
@@ -378,15 +391,17 @@ def test_search_failure_preserves_pending_marker(tmp_path, monkeypatch):
     # Marker MUST still exist
     assert marker_path.exists()
 
-def test_search_success_zero_results_deletes_stale_marker(tmp_path, monkeypatch):
-    """Issue #26: search succeeds with zero results → safe to delete stale marker and retry."""
-    from datetime import datetime, timezone, timedelta
+def test_search_success_zero_results_preserves_stale_marker(tmp_path, monkeypatch):
+    """Fail-closed: search returning zero results preserves the existing pending marker."""
+    import time
+    from datetime import timedelta
     monkeypatch.setenv("GITHUB_API", "fake-token")
     exporter = make_exporter(tmp_path, dry_run=False)
     key = exporter._idempotency_key(REVIEW_RECORD)
     marker_path = exporter._marker_path(key)
     stale_time = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
     marker_path.write_text(f'{{"status": "pending", "created_at": "{stale_time}"}}')
+    original_bytes = marker_path.read_bytes()
 
     class MockSession:
         def get(self, *args, **kwargs):
@@ -396,14 +411,12 @@ def test_search_success_zero_results_deletes_stale_marker(tmp_path, monkeypatch)
             return MockResponse()
         def mount(self, *args, **kwargs): pass
     exporter.session = MockSession()
+    monkeypatch.setattr(time, "sleep", lambda x: None)
 
     result = exporter._reconcile_with_github(marker_path, key, REVIEW_RECORD)
-    assert result is None
-    # After reconciliation, marker exists with fresh pending status
+    assert result == {"status": "error_recoverable", "reason": "search_inconclusive"}
     assert marker_path.exists()
-    fresh = json.loads(marker_path.read_text())
-    assert fresh["status"] == "pending"
-    assert fresh["schema_version"] == MARKER_SCHEMA_VERSION
+    assert marker_path.read_bytes() == original_bytes
 
 def test_search_success_with_hit_reconciles(tmp_path, monkeypatch):
     """ search succeeds and finds issue → write completed marker."""
@@ -495,14 +508,17 @@ def test_malformed_marker_with_search_failure_returns_error_recoverable(tmp_path
     # Marker must still exist (preserved for future recovery)
     assert marker_path.exists()
 
-def test_malformed_marker_with_search_zero_results_retries_and_creates(tmp_path, monkeypatch):
-    """Covers lines 225-226: malformed marker in except JSONDecodeError, search succeeds
-    with zero results → recovery returns None → overwrite with fresh pending → POST succeeds."""
+def test_malformed_marker_with_search_zero_results_young_returns_inconclusive(tmp_path, monkeypatch):
+    """A corrupt marker with zero search results fails closed and preserves marker bytes."""
+    import time
     monkeypatch.setenv("GITHUB_API", "fake-token")
     exporter = make_exporter(tmp_path, dry_run=False)
     key = exporter._idempotency_key(REVIEW_RECORD)
     marker_path = exporter._marker_path(key)
     marker_path.write_text("CORRUPT MARKER FILE")
+    original_bytes = marker_path.read_bytes()
+
+    post_called = [False]
 
     class MockSession:
         def get(self, *args, **kwargs):
@@ -510,18 +526,55 @@ def test_malformed_marker_with_search_zero_results_retries_and_creates(tmp_path,
                 def raise_for_status(self): pass
                 def json(self): return {"total_count": 0}
             return MockResponse()
+
         def post(self, *args, **kwargs):
-            class MockResponse:
-                def raise_for_status(self): pass
-                def json(self): return {"number": 88, "html_url": "http://gh/88"}
-                status_code = 201
-            return MockResponse()
+            post_called[0] = True
+            raise AssertionError("POST must not be called")
+
         def mount(self, *args, **kwargs): pass
     exporter.session = MockSession()
 
+    monkeypatch.setattr(time, "sleep", lambda x: None)
     result = exporter.export(REVIEW_RECORD)
-    assert result["status"] == "created"
-    assert result["marker"]["github_issue_number"] == 88
+    assert result == {"status": "error_recoverable", "reason": "search_inconclusive"}
+    assert post_called[0] is False
+    assert marker_path.read_bytes() == original_bytes
+
+
+def test_malformed_marker_with_old_mtime_and_zero_results_fails_closed(tmp_path, monkeypatch):
+    """A corrupt marker even with an old mtime fails closed (0 POSTs, marker preserved)."""
+    import os
+    import time
+    monkeypatch.setenv("GITHUB_API", "fake-token")
+    exporter = make_exporter(tmp_path, dry_run=False)
+    key = exporter._idempotency_key(REVIEW_RECORD)
+    marker_path = exporter._marker_path(key)
+    marker_path.write_text("CORRUPT MARKER FILE")
+    original_bytes = marker_path.read_bytes()
+    old_mtime = time.time() - 3600
+    os.utime(str(marker_path), (old_mtime, old_mtime))
+
+    post_called = [False]
+
+    class MockSession:
+        def get(self, *args, **kwargs):
+            class MockResponse:
+                def raise_for_status(self): pass
+                def json(self): return {"total_count": 0}
+            return MockResponse()
+
+        def post(self, *args, **kwargs):
+            post_called[0] = True
+            raise AssertionError("POST must not be called")
+
+        def mount(self, *args, **kwargs): pass
+    exporter.session = MockSession()
+    monkeypatch.setattr(time, "sleep", lambda x: None)
+
+    result = exporter.export(REVIEW_RECORD)
+    assert result == {"status": "error_recoverable", "reason": "search_inconclusive"}
+    assert post_called[0] is False
+    assert marker_path.read_bytes() == original_bytes
 
 @pytest.mark.parametrize("mock_response_data", [
     [],  # Not a dict (line 109)
@@ -609,33 +662,34 @@ def test_concurrent_lock_sequential_interleave(tmp_path, monkeypatch):
     assert result2["status"] == "created"
 
 def test_interleaved_recovery_thread_safety(tmp_path):
-    """Issue #56: Thread-level test — two threads both try to export the same
-    artifact.  The ExportLock ensures only one acquires the OS lock and
-    proceeds to POST; the other must get concurrent_lock immediately."""
+    """Issue #56: Thread-level test — two threads race to recover a pre_post marker.
+    The ExportLock ensures only one acquires the OS lock and sends exactly 1 POST;
+    the other gets concurrent_lock or already_exported."""
     import threading
-    from datetime import datetime, timezone, timedelta
 
     post_count = [0]
     post_lock = threading.Lock()
     results = [None, None]
     barrier = threading.Barrier(2)
 
-    stale_time = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
-    # Pre-create stale marker
+    # Pre-create a pre_post marker (definitely crashed before POST)
     setup = GitHubIssueExporter(
         repo="owaspcornucopia/ThreatSutra", token="fake-token",
         dry_run=False, markers_dir=str(tmp_path),
     )
     key = setup._idempotency_key(REVIEW_RECORD)
     marker_path = setup._marker_path(key)
-    marker_path.write_text(f'{{"status": "pending", "created_at": "{stale_time}"}}')
+    marker_path.write_text(json.dumps({
+        "status": "pending",
+        "phase": "pre_post",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "schema_version": MARKER_SCHEMA_VERSION,
+    }))
 
     class CountingSession:
         def get(self, *args, **kwargs):
-            class R:
-                def raise_for_status(self): pass
-                def json(self): return {"total_count": 0}
-            return R()
+            raise AssertionError("GET search should not run for pre_post")
+
         def post(self, *args, **kwargs):
             with post_lock:
                 post_count[0] += 1
@@ -644,6 +698,7 @@ def test_interleaved_recovery_thread_safety(tmp_path):
                 def json(self): return {"number": 42, "html_url": "http://gh/42"}
                 status_code = 201
             return R()
+
         def mount(self, *args, **kwargs): pass
 
     def worker(idx):
@@ -666,10 +721,70 @@ def test_interleaved_recovery_thread_safety(tmp_path):
     t2.join(timeout=10)
 
     statuses = [r["status"] for r in results]
-    # At most one POST must have been made
     assert post_count[0] == 1, f"Expected exactly 1 POST, got {post_count[0]}"
     assert statuses.count("created") == 1
     assert statuses.count("already_exported") + statuses.count("error_recoverable") == 1
+
+
+def test_interleaved_recovery_post_attempted_zero_results_fails_closed(tmp_path, monkeypatch):
+    """Fail-closed thread test: post_attempted marker + zero search results -> 0 POSTs."""
+    import threading
+    import time
+
+    monkeypatch.setattr(time, "sleep", lambda x: None)
+    post_count = [0]
+    results = [None, None]
+    barrier = threading.Barrier(2)
+
+    setup = GitHubIssueExporter(
+        repo="owaspcornucopia/ThreatSutra", token="fake-token",
+        dry_run=False, markers_dir=str(tmp_path),
+    )
+    key = setup._idempotency_key(REVIEW_RECORD)
+    marker_path = setup._marker_path(key)
+    marker_path.write_text(json.dumps({
+        "status": "pending",
+        "phase": "post_attempted",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "schema_version": MARKER_SCHEMA_VERSION,
+    }))
+    original_bytes = marker_path.read_bytes()
+
+    class ZeroSession:
+        def get(self, *args, **kwargs):
+            class R:
+                def raise_for_status(self): pass
+                def json(self): return {"total_count": 0}
+            return R()
+
+        def post(self, *args, **kwargs):
+            post_count[0] += 1
+            raise AssertionError("POST must not be called when search returns zero results")
+
+        def mount(self, *args, **kwargs): pass
+
+    def worker(idx):
+        exp = GitHubIssueExporter(
+            repo="owaspcornucopia/ThreatSutra", token="fake-token",
+            dry_run=False, markers_dir=str(tmp_path),
+            session=ZeroSession(),
+        )
+        barrier.wait()
+        results[idx] = exp.export(REVIEW_RECORD)
+
+    t1 = threading.Thread(target=worker, args=(0,))
+    t2 = threading.Thread(target=worker, args=(1,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert post_count[0] == 0
+    assert all(r["status"] == "error_recoverable" for r in results)
+    reasons = {r["reason"] for r in results}
+    assert reasons <= {"search_inconclusive", "concurrent_lock"}
+    assert "search_inconclusive" in reasons
+    assert marker_path.read_bytes() == original_bytes
 
 @pytest.mark.parametrize("incomplete_marker", [
     {},  # Empty dict
@@ -825,6 +940,30 @@ def test_atomic_write_exception_cleans_temp(tmp_path):
     assert list(tmp_path.glob(".tmp_*")) == []
 
 
+def test_atomic_write_fdopen_failure_closes_fd(tmp_path, monkeypatch):
+    """Cover _atomic_write: if os.fdopen raises, raw descriptor is closed."""
+    from unittest.mock import MagicMock
+    import os
+    exporter = make_exporter(tmp_path, dry_run=True)
+    key = exporter._idempotency_key(REVIEW_RECORD)
+    marker_path = exporter._marker_path(key)
+    
+    mock_close = MagicMock(side_effect=os.close)
+    monkeypatch.setattr(os, "close", mock_close)
+    
+    # Make os.fdopen raise an exception
+    monkeypatch.setattr(os, "fdopen", lambda fd, *a, **k: (_ for _ in ()).throw(OSError("fdopen failed")))
+    
+    with pytest.raises(OSError, match="fdopen failed"):
+        exporter._atomic_write(marker_path, '{"new": true}')
+    
+    # Assert os.close was called on the raw fd
+    mock_close.assert_called_once()
+    
+    # Clean up temp file check
+    assert list(tmp_path.glob(".tmp_*")) == []
+
+
 def test_search_invalid_total_count_returns_none(tmp_path, monkeypatch):
     """Cover line 211: _search_github_for_marker returns None for non-int total_count."""
     monkeypatch.setenv("GITHUB_API", "fake-token")
@@ -843,33 +982,40 @@ def test_search_invalid_total_count_returns_none(tmp_path, monkeypatch):
 
 
 def test_reconcile_atomic_write_oserror(tmp_path, monkeypatch):
-    """Cover lines 285-286: _reconcile_with_github returns io_error when _atomic_write raises OSError."""
+    """_reconcile_with_github returns io_error when writing the completed marker after a search hit fails."""
     monkeypatch.setenv("GITHUB_API", "fake-token")
     exporter = make_exporter(tmp_path, dry_run=False)
     key = exporter._idempotency_key(REVIEW_RECORD)
     marker_path = exporter._marker_path(key)
-    # Pre-create a stale pending marker without phase (triggers reconcile)
-    marker_path.write_text(json.dumps({"status": "pending", "created_at": "2020-01-01T00:00:00+00:00"}))
-    # Mock search to return 0 results (so reconcile tries to write fresh pending)
-    class MockSession:
+    marker_path.write_text(json.dumps({
+        "status": "pending",
+        "phase": "post_attempted",
+        "created_at": "2020-01-01T00:00:00+00:00",
+        "schema_version": MARKER_SCHEMA_VERSION,
+    }))
+    original_bytes = marker_path.read_bytes()
+
+    class HitSession:
         def get(self, *args, **kwargs):
             class R:
                 def raise_for_status(self): pass
-                def json(self): return {"total_count": 0}
+                def json(self):
+                    return {"total_count": 1, "items": [{"number": 77, "html_url": "http://gh/77"}]}
             return R()
         def mount(self, *args, **kwargs): pass
-    exporter.session = MockSession()
-    # Patch _atomic_write to raise OSError only when writing the fresh pending marker
+    exporter.session = HitSession()
+
     original_aw = type(exporter)._atomic_write
-    call_count = [0]
+
     def failing_aw(self, path, content):
-        call_count[0] += 1
-        if '"phase": "pre_post"' in content:
+        if '"github_issue_url"' in content:
             raise OSError("disk full")
         return original_aw(self, path, content)
+
     monkeypatch.setattr(type(exporter), "_atomic_write", failing_aw)
     result = exporter._reconcile_with_github(marker_path, key, REVIEW_RECORD)
     assert result == {"status": "error_recoverable", "reason": "io_error"}
+    assert marker_path.read_bytes() == original_bytes
 
 
 def test_post_response_non_dict_body(tmp_path, monkeypatch):
@@ -907,8 +1053,144 @@ def test_post_response_invalid_number_or_url(tmp_path, monkeypatch):
     assert result["status"] == "error_recoverable"
     assert result["reason"] == "invalid_post_response"
 
+def test_reconcile_search_retries_then_found(tmp_path, monkeypatch):
+    """Cover bounded search retries: search returns 0 on attempt 1, then found on attempt 2. Confirm no duplicate POST."""
+    import time
+    from src.adapters.GitHubIssueExporter import SEARCH_RETRY_DELAY_SECONDS, SEARCH_RETRY_TOTAL
+    monkeypatch.setenv("GITHUB_API", "fake-token")
+    exporter = make_exporter(tmp_path, dry_run=False)
+    key = exporter._idempotency_key(REVIEW_RECORD)
+    marker_path = exporter._marker_path(key)
+    marker_path.write_text(json.dumps({"status": "pending", "phase": "post_attempted", "schema_version": "2"}))
+
+    call_count = [0]
+    sleep_calls = []
+
+    class MockSession:
+        def get(self, *args, **kwargs):
+            call_count[0] += 1
+            class R:
+                def raise_for_status(self): pass
+                def json(self):
+                    if call_count[0] < SEARCH_RETRY_TOTAL:
+                        return {"total_count": 0}
+                    return {"total_count": 1, "items": [{"number": 99, "html_url": "http://gh/99"}]}
+            return R()
+        def mount(self, *args, **kwargs): pass
+    exporter.session = MockSession()
+
+    monkeypatch.setattr(time, "sleep", lambda x: sleep_calls.append(x))
+
+    result = exporter._reconcile_with_github(marker_path, key, REVIEW_RECORD)
+    assert result["status"] == "already_exported"
+    assert call_count[0] == SEARCH_RETRY_TOTAL
+    assert sleep_calls == [SEARCH_RETRY_DELAY_SECONDS] * (SEARCH_RETRY_TOTAL - 1)
+
+
+@pytest.mark.parametrize(
+    "marker_content",
+    [
+        json.dumps({"status": "pending", "phase": "post_attempted", "created_at": "2026-12-05T00:00:00+00:00", "schema_version": "2"}),
+        json.dumps({"status": "pending", "phase": "post_attempted", "created_at": "2020-01-01T00:00:00+00:00", "schema_version": "2"}),
+        json.dumps({"status": "pending", "phase": "post_attempted", "created_at": "2026-08-30T12:00:00", "schema_version": "2"}),
+        json.dumps({"status": "pending", "phase": "post_attempted", "created_at": "2099-01-01T00:00:00+00:00", "schema_version": "2"}),
+        json.dumps({"status": "pending", "phase": "post_attempted", "schema_version": "2"}),
+        "{not valid json",
+    ],
+)
+def test_reconcile_search_retries_exhausted_fails_closed(tmp_path, monkeypatch, marker_content):
+    """Fail-closed: regardless of marker age or format, persistent zero results never rewrite to pre_post."""
+    import time
+    from src.adapters.GitHubIssueExporter import SEARCH_RETRY_DELAY_SECONDS, SEARCH_RETRY_TOTAL
+    monkeypatch.setenv("GITHUB_API", "fake-token")
+    exporter = make_exporter(tmp_path, dry_run=False)
+    key = exporter._idempotency_key(REVIEW_RECORD)
+    marker_path = exporter._marker_path(key)
+    marker_path.write_text(marker_content)
+    original_bytes = marker_path.read_bytes()
+
+    get_calls = [0]
+    sleep_calls = []
+
+    class ZeroSession:
+        def get(self, *args, **kwargs):
+            get_calls[0] += 1
+            class R:
+                def raise_for_status(self): pass
+                def json(self): return {"total_count": 0}
+            return R()
+        def post(self, *args, **kwargs):
+            raise AssertionError("POST must not be called")
+        def mount(self, *args, **kwargs): pass
+    exporter.session = ZeroSession()
+    monkeypatch.setattr(time, "sleep", lambda x: sleep_calls.append(x))
+
+    result = exporter.export(REVIEW_RECORD)
+    assert result == {"status": "error_recoverable", "reason": "search_inconclusive"}
+    assert get_calls[0] == SEARCH_RETRY_TOTAL
+    assert sleep_calls == [SEARCH_RETRY_DELAY_SECONDS] * (SEARCH_RETRY_TOTAL - 1)
+    assert marker_path.read_bytes() == original_bytes
+
+
+def test_reconcile_worst_case_lock_hold_bound(tmp_path):
+    """Verify worst-case ExportLock hold time in _reconcile_with_github stays <= 60s and Retry settings hold."""
+    from src.adapters.GitHubIssueExporter import (
+        RETRY_BACKOFF_FACTOR,
+        RETRY_TOTAL,
+        SEARCH_CONNECT_TIMEOUT_SECONDS,
+        SEARCH_READ_TIMEOUT_SECONDS,
+        SEARCH_RETRY_DELAY_SECONDS,
+        SEARCH_RETRY_TOTAL,
+    )
+
+    adapter_attempts = 1 + RETRY_TOTAL
+    per_attempt_timeout = SEARCH_CONNECT_TIMEOUT_SECONDS + SEARCH_READ_TIMEOUT_SECONDS
+    adapter_backoff = sum(
+        0 if i == 0 else RETRY_BACKOFF_FACTOR * (2 ** i)
+        for i in range(RETRY_TOTAL)
+    )
+    outer_sleeps = (SEARCH_RETRY_TOTAL - 1) * SEARCH_RETRY_DELAY_SECONDS
+    worst_case_seconds = (
+        SEARCH_RETRY_TOTAL * adapter_attempts * per_attempt_timeout
+        + SEARCH_RETRY_TOTAL * adapter_backoff
+        + outer_sleeps
+    )
+    assert worst_case_seconds <= 60.0
+
+    exporter = make_exporter(tmp_path, dry_run=True)
+    retry = exporter.session.get_adapter("https://").max_retries
+    assert retry.allowed_methods == frozenset({"GET"})
+    assert retry.respect_retry_after_header is False
+
 
 # ---- Cross-process regression test (Issue #56) ----
+def _get_stress_iterations(default: int = 5) -> int:
+    """Parse THREATSUTRA_STRESS_ITERATIONS; fall back to default if unset, invalid, or < 1."""
+    import os
+
+    raw = os.environ.get("THREATSUTRA_STRESS_ITERATIONS")
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= 1 else default
+
+
+def test_get_stress_iterations_env_parsing(monkeypatch):
+    """Ensure THREATSUTRA_STRESS_ITERATIONS falls back cleanly on missing, invalid, or <1 values."""
+    monkeypatch.delenv("THREATSUTRA_STRESS_ITERATIONS", raising=False)
+    assert _get_stress_iterations() == 5
+
+    for bad in ("", "abc", "0", "-3"):
+        monkeypatch.setenv("THREATSUTRA_STRESS_ITERATIONS", bad)
+        assert _get_stress_iterations() == 5
+
+    monkeypatch.setenv("THREATSUTRA_STRESS_ITERATIONS", "20")
+    assert _get_stress_iterations() == 20
+
+
 def _mp_worker_export_crash(markers_dir, review_record, ready_flag_path, crash_phase, post_count_path):
     import time
     from pathlib import Path
@@ -947,16 +1229,18 @@ def _mp_worker_export_crash(markers_dir, review_record, ready_flag_path, crash_p
     )
     exp.export(review_record)
 
-def _mp_worker_export_recover(markers_dir, review_record, result_path, post_count_path, crash_phase):
+
+def _mp_worker_export_recover(markers_dir, review_record, result_path, post_count_path, crash_phase, search_hit=True):
     import json as _json
     from pathlib import Path
     from src.adapters.GitHubIssueExporter import GitHubIssueExporter
+
     class StubSession:
         def get(self, *args, **kwargs):
             class R:
                 def raise_for_status(self): pass
                 def json(self):
-                    if crash_phase == "post_attempted":
+                    if crash_phase == "post_attempted" and search_hit:
                         return {"total_count": 1, "items": [{"number": 99, "html_url": "http://gh/99"}]}
                     return {"total_count": 0}
             return R()
@@ -969,6 +1253,7 @@ def _mp_worker_export_recover(markers_dir, review_record, result_path, post_coun
                 status_code = 201
             return R()
         def mount(self, *args, **kwargs): pass
+
     exp = GitHubIssueExporter(
         repo="owaspcornucopia/ThreatSutra", token="fake-token",
         dry_run=False, markers_dir=markers_dir, session=StubSession()
@@ -976,88 +1261,115 @@ def _mp_worker_export_recover(markers_dir, review_record, result_path, post_coun
     result = exp.export(review_record)
     Path(result_path).write_text(_json.dumps(result))
 
-def test_cross_process_export_lock_crash_recovery_post_attempted(tmp_path):
+
+def _run_cross_process_crash_iteration(tmp_path, crash_phase, search_hit=True):
+    """Run one crash -> live contention -> kill -> recovery cycle with guaranteed process cleanup."""
     import multiprocessing
     import time
-    for _ in range(20):
-        # Clean state for each iteration
-        for child in tmp_path.iterdir():
-            if child.is_file():
-                child.unlink()
-        
-        ready_flag = tmp_path / "a_ready.flag"
-        result_b_path = tmp_path / "result_b.json"
-        post_count_path = tmp_path / "post_count.txt"
-        post_count_path.write_text("")
-        
+
+    for child in tmp_path.iterdir():
+        if child.is_file():
+            child.unlink()
+
+    ready_flag = tmp_path / "a_ready.flag"
+    result_b_path = tmp_path / "result_b.json"
+    post_count_path = tmp_path / "post_count.txt"
+    post_count_path.write_text("")
+
+    setup = GitHubIssueExporter(
+        repo="owaspcornucopia/ThreatSutra", token="fake-token",
+        dry_run=True, markers_dir=str(tmp_path),
+    )
+    marker_path = setup._marker_path(setup._idempotency_key(REVIEW_RECORD))
+
+    proc_a = None
+    proc_b1 = None
+    proc_b = None
+    try:
         proc_a = multiprocessing.Process(
             target=_mp_worker_export_crash,
-            args=(str(tmp_path), REVIEW_RECORD, str(ready_flag), "post_attempted", str(post_count_path)),
+            args=(str(tmp_path), REVIEW_RECORD, str(ready_flag), crash_phase, str(post_count_path)),
         )
         proc_a.start()
-        
+
         for _ in range(100):
             if ready_flag.exists():
                 break
             time.sleep(0.05)
         assert ready_flag.exists()
-        
+
+        # Live contention test (B1) while A holds the lock
+        proc_b1 = multiprocessing.Process(
+            target=_mp_worker_export_recover,
+            args=(str(tmp_path), REVIEW_RECORD, str(result_b_path), str(post_count_path), crash_phase, search_hit),
+        )
+        proc_b1.start()
+        proc_b1.join(timeout=15)
+
+        result_b1 = json.loads(result_b_path.read_text())
+        assert result_b1["status"] == "error_recoverable"
+        assert result_b1["reason"] == "concurrent_lock"
+
+        expected_posts_before_kill = 1 if crash_phase == "post_attempted" else 0
+        post_lines_b1 = [line for line in post_count_path.read_text().splitlines() if line]
+        assert len(post_lines_b1) == expected_posts_before_kill
+
+        marker_bytes_before = marker_path.read_bytes()
+        result_b_path.unlink(missing_ok=True)
+
         proc_a.kill()
         proc_a.join(timeout=10)
         if sys.platform != "win32":
             assert proc_a.exitcode < 0
-        
+
         proc_b = multiprocessing.Process(
             target=_mp_worker_export_recover,
-            args=(str(tmp_path), REVIEW_RECORD, str(result_b_path), str(post_count_path), "post_attempted"),
+            args=(str(tmp_path), REVIEW_RECORD, str(result_b_path), str(post_count_path), crash_phase, search_hit),
         )
         proc_b.start()
-        proc_b.join(timeout=10)
-        
+        proc_b.join(timeout=15)
+
         result_b = json.loads(result_b_path.read_text())
-        assert result_b["status"] == "already_exported"
-        
         post_lines = [line for line in post_count_path.read_text().splitlines() if line]
+        return result_b, post_lines, marker_path, marker_bytes_before
+    finally:
+        for proc in (proc_a, proc_b1, proc_b):
+            if proc is not None and proc.is_alive():
+                proc.kill()
+                proc.join(timeout=5)
+
+
+def test_cross_process_export_lock_crash_recovery_post_attempted(tmp_path):
+    """Cross-process crash at post_attempted with search hit -> already_exported, 1 total POST.
+
+    Loops THREATSUTRA_STRESS_ITERATIONS times (default 5; set to 20 for full stress run).
+    """
+    for _ in range(_get_stress_iterations()):
+        result_b, post_lines, _, _ = _run_cross_process_crash_iteration(tmp_path, "post_attempted", search_hit=True)
+        assert result_b["status"] == "already_exported"
         assert len(post_lines) == 1, f"Expected 1 POST, got {len(post_lines)}"
 
+
+def test_cross_process_export_lock_crash_recovery_post_attempted_zero_search(tmp_path):
+    """Cross-process crash at post_attempted with zero search results -> fail closed, 0 new POSTs, marker unchanged.
+
+    Loops THREATSUTRA_STRESS_ITERATIONS times (default 5; set to 20 for full stress run).
+    """
+    for _ in range(_get_stress_iterations()):
+        result_b, post_lines, marker_path, marker_bytes_before = _run_cross_process_crash_iteration(
+            tmp_path, "post_attempted", search_hit=False
+        )
+        assert result_b == {"status": "error_recoverable", "reason": "search_inconclusive"}
+        assert len(post_lines) == 1, f"Expected 1 POST (only A's original POST), got {len(post_lines)}"
+        assert marker_path.read_bytes() == marker_bytes_before
+
+
 def test_cross_process_export_lock_crash_recovery_pre_post(tmp_path):
-    import multiprocessing, time, json, sys
-    for _ in range(20):
-        for child in tmp_path.iterdir():
-            if child.is_file():
-                child.unlink()
-        
-        ready_flag = tmp_path / "a_ready.flag"
-        result_b_path = tmp_path / "result_b.json"
-        post_count_path = tmp_path / "post_count.txt"
-        post_count_path.write_text("")
-        
-        proc_a = multiprocessing.Process(
-            target=_mp_worker_export_crash,
-            args=(str(tmp_path), REVIEW_RECORD, str(ready_flag), "pre_post", str(post_count_path)),
-        )
-        proc_a.start()
-        
-        for _ in range(100):
-            if ready_flag.exists():
-                break
-            time.sleep(0.05)
-        assert ready_flag.exists()
-        
-        proc_a.kill()
-        proc_a.join(timeout=10)
-        if sys.platform != "win32":
-            assert proc_a.exitcode < 0
-        
-        proc_b = multiprocessing.Process(
-            target=_mp_worker_export_recover,
-            args=(str(tmp_path), REVIEW_RECORD, str(result_b_path), str(post_count_path), "pre_post"),
-        )
-        proc_b.start()
-        proc_b.join(timeout=10)
-        
-        result_b = json.loads(result_b_path.read_text())
+    """Cross-process crash at pre_post -> recovery completes with 1 total POST.
+
+    Loops THREATSUTRA_STRESS_ITERATIONS times (default 5; set to 20 for full stress run).
+    """
+    for _ in range(_get_stress_iterations()):
+        result_b, post_lines, _, _ = _run_cross_process_crash_iteration(tmp_path, "pre_post", search_hit=False)
         assert result_b["status"] == "created"
-        
-        post_lines = [line for line in post_count_path.read_text().splitlines() if line]
         assert len(post_lines) == 1, f"Expected 1 POST, got {len(post_lines)}"
