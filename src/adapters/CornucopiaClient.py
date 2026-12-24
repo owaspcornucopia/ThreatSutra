@@ -6,7 +6,7 @@ returned standards.
 """
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -62,7 +62,7 @@ class CornucopiaClient:
         self._provenance_by_edition[edition] = {
             "source_type": "cornucopia_api",
             "location": url,
-            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+            "retrieved_at": datetime.now(UTC).isoformat(),
             "content_hash": hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest(),
             "api_version": payload["meta"]["version"],
         }

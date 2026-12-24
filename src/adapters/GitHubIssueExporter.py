@@ -6,7 +6,9 @@ import hashlib
 import json
 import logging
 import os
-from datetime import datetime, timezone
+import tempfile
+import time
+from datetime import datetime, UTC
 from pathlib import Path
 import portalocker
 import portalocker.exceptions
@@ -20,10 +22,20 @@ from src.validation import (
 )
 
 DEFAULT_TIMEOUT_SECONDS = 10
-PENDING_TIMEOUT_SECONDS = 300
+SEARCH_CONNECT_TIMEOUT_SECONDS = 2
+SEARCH_READ_TIMEOUT_SECONDS = 3
 RETRY_TOTAL = 3
 RETRY_BACKOFF_FACTOR = 0.5
 RETRY_STATUS_CODES = (429, 500, 502, 503, 504)
+SEARCH_RETRY_TOTAL = 2
+SEARCH_RETRY_DELAY_SECONDS = 2.0
+# Worst-case ExportLock hold time in _reconcile_with_github (seconds):
+#   SEARCH_RETRY_TOTAL * (1 + RETRY_TOTAL) * (SEARCH_CONNECT_TIMEOUT_SECONDS + SEARCH_READ_TIMEOUT_SECONDS)
+#   + SEARCH_RETRY_TOTAL * sum(0 if i == 0 else RETRY_BACKOFF_FACTOR * (2 ** i) for i in range(RETRY_TOTAL))
+#   + (SEARCH_RETRY_TOTAL - 1) * SEARCH_RETRY_DELAY_SECONDS
+# = 2 * 4 * (2 + 3) + 2 * (0 + 1.0 + 2.0) + 1 * 2.0 = 48.0s (<= 60s target).
+# Timeout uses a (connect, read) tuple smaller than POST's DEFAULT_TIMEOUT_SECONDS,
+# and respect_retry_after_header=False ensures a 429 cannot extend the lock.
 EXPORT_MARKERS_DIRNAME = "export_markers"
 MARKER_SCHEMA_VERSION = "2"
 
@@ -116,11 +128,16 @@ class GitHubIssueExporter:
         self.markers_dir = Path(markers_dir) if markers_dir else project_root / "outputs" / EXPORT_MARKERS_DIRNAME
         self.markers_dir.mkdir(parents=True, exist_ok=True)
         self.session = session or requests.Session()
+        # Restrict retries to idempotent GET (search). POST is never retried on
+        # read errors, timeouts, or 5xx/429. In urllib3 2.x Retry.increment,
+        # connect-phase failures are not gated by allowed_methods, so POST can
+        # still be retried on connect errors before any request bytes are sent.
         retry = Retry(
             total=RETRY_TOTAL,
             backoff_factor=RETRY_BACKOFF_FACTOR,
             status_forcelist=RETRY_STATUS_CODES,
-            allowed_methods=frozenset({"POST"}),
+            allowed_methods=frozenset({"GET"}),
+            respect_retry_after_header=False,
             raise_on_status=False,
         )
         self.session.mount("https://", HTTPAdapter(max_retries=retry))
@@ -153,6 +170,26 @@ class GitHubIssueExporter:
         """Path for the per-key exclusive lock file."""
         return self.markers_dir / f"{key}.lock"
 
+    def _atomic_write(self, path: Path, content: str) -> None:
+        fd, temp_path = tempfile.mkstemp(dir=path.parent, prefix=".tmp_")
+        try:
+            try:
+                file_obj = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with file_obj as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, path)
+        except BaseException:
+            # Close happens above (via fdopen or the inner except); remove the
+            # temp file.  On Windows the file must be closed before unlink.
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            raise
+
     def _build_title_and_body(self, artifact: dict, key: str) -> tuple:
         label = ARTIFACT_TITLES[artifact["artifact_type"]]
         title = sanitize_text(f"[ThreatSutra] {label}: {artifact['text']}"[:250])
@@ -183,8 +220,12 @@ class GitHubIssueExporter:
         params = {"q": f"repo:{self.repo} is:issue in:body threatsutra-marker:{key}"}
         headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {self.token}"}
 
+        search_timeout = (
+            min(self.timeout, SEARCH_CONNECT_TIMEOUT_SECONDS),
+            min(self.timeout, SEARCH_READ_TIMEOUT_SECONDS),
+        )
         try:
-            response = self.session.get(url, headers=headers, params=params, timeout=self.timeout)
+            response = self.session.get(url, headers=headers, params=params, timeout=search_timeout)
             response.raise_for_status()
             try:
                 data = response.json()
@@ -222,19 +263,28 @@ class GitHubIssueExporter:
         except requests.RequestException:
             return None
 
-    def _reconcile_with_github(self, marker_path: Path, key: str, review_record: dict) -> dict | None:
+    def _reconcile_with_github(self, marker_path: Path, key: str, review_record: dict) -> dict:
         """Reconciles a stale, malformed, or unsupported-version pending marker with GitHub.
 
         IMPORTANT: The caller MUST already hold the ExportLock for this key.
         This method does NOT acquire or release any lock.
 
+        Fails closed: GitHub's search index is eventually consistent, so a zero
+        result never proves a prior POST failed.  After bounded search retries,
+        if no issue is found, the existing marker is preserved untouched and
+        ``search_inconclusive`` is returned.
+
         Returns:
-          dict  – a terminal result (already_exported / error_recoverable).
-          None  – search confirmed no remote issue exists; the stale marker has
-                  been overwritten with a fresh pending marker.  The caller
-                  should proceed to POST.
+          dict  – already_exported (when found on GitHub) or error_recoverable
+                  (search_failed / search_inconclusive / io_error).
         """
-        search_result = self._search_github_for_marker(key)
+        search_result = None
+        for attempt in range(SEARCH_RETRY_TOTAL):
+            search_result = self._search_github_for_marker(key)
+            if search_result is None or search_result.get("found"):
+                break
+            if attempt < SEARCH_RETRY_TOTAL - 1:
+                time.sleep(SEARCH_RETRY_DELAY_SECONDS)
 
         if search_result is None:
             # Search failed — cannot determine remote state.
@@ -256,21 +306,15 @@ class GitHubIssueExporter:
                 "provenance": review_record.get("provenance"),
                 "schema_version": MARKER_SCHEMA_VERSION,
             }
-            marker_path.write_text(json.dumps(marker, indent=2))
+            try:
+                self._atomic_write(marker_path, json.dumps(marker, indent=2))
+            except OSError:
+                return {"status": "error_recoverable", "reason": "io_error"}
             return {"status": "already_exported", "marker": marker}
 
-        # Search succeeded, no match — overwrite the stale marker with a fresh
-        # pending marker so the caller can POST.
-        pending_content = json.dumps({
-            "status": "pending",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "schema_version": MARKER_SCHEMA_VERSION,
-        })
-        try:
-            marker_path.write_text(pending_content)
-        except OSError:
-            return {"status": "error_recoverable", "reason": "io_error"}
-        return None
+        # Zero results after bounded retries — fail closed.  Preserve the
+        # existing marker bytes untouched so an operator can inspect/recover.
+        return {"status": "error_recoverable", "reason": "search_inconclusive"}
 
     def _recover_pending_marker(self, marker_path: Path, key: str, review_record: dict) -> dict | None:
         """
@@ -293,28 +337,14 @@ class GitHubIssueExporter:
         if marker_version and marker_version != MARKER_SCHEMA_VERSION:
             return self._reconcile_with_github(marker_path, key, review_record)
 
-        created_at_str = existing_marker.get("created_at")
-        if not created_at_str:
-            timed_out = True
-        else:
-            try:
-                created_at = datetime.fromisoformat(str(created_at_str))
-                # If naive, treat as timed out to force reconciliation
-                if created_at.tzinfo is None:
-                    timed_out = True
-                else:
-                    timed_out = (datetime.now(timezone.utc) - created_at).total_seconds() > PENDING_TIMEOUT_SECONDS
-            except (ValueError, TypeError):
-                timed_out = True
+        phase = existing_marker.get("phase")
+        if phase == "pre_post":
+            # The previous process crashed before POST. Safe to immediately retry.
+            return None
 
-        if timed_out:
-            return self._reconcile_with_github(marker_path, key, review_record)
-
-        # Fresh pending marker: another process may be in-flight, or the
-        # previous process crashed after marker creation but before POST.
-        # Returning "already_exported" would be a lie — no issue URL exists.
-        # Return error_recoverable so the caller knows to retry later.
-        return {"status": "error_recoverable", "reason": "export_in_flight"}
+        # phase is "post_attempted" or missing (legacy/corrupt). 
+        # Ambiguous state! Must search GitHub.
+        return self._reconcile_with_github(marker_path, key, review_record)
 
     def export(self, review_record: dict) -> dict:
         """
@@ -375,18 +405,16 @@ class GitHubIssueExporter:
                         if is_valid:
                             return {"status": "already_exported", "marker": marker_data}
                         # Incomplete completed marker — reconcile with GitHub.
-                        recovered = self._reconcile_with_github(marker_path, key, review_record)
-                        if recovered is not None:
-                            return recovered
-                        # Reconcile returned None → proceed to POST
+                        return self._reconcile_with_github(marker_path, key, review_record)
             else:
                 # No marker exists — write a fresh pending marker.
                 pending_content = json.dumps({
                     "status": "pending",
-                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "phase": "pre_post",
+                    "created_at": datetime.now(UTC).isoformat(),
                     "schema_version": MARKER_SCHEMA_VERSION,
                 })
-                marker_path.write_text(pending_content)
+                self._atomic_write(marker_path, pending_content)
 
             # --- POST the GitHub issue ---
             title, body = self._build_title_and_body(artifact, key)
@@ -398,6 +426,15 @@ class GitHubIssueExporter:
                 raise RuntimeError(
                     "GITHUB_API token is required for live export (see .env.example)."
                 )
+
+            attempted_content = json.dumps({
+                "status": "pending",
+                "phase": "post_attempted",
+                "created_at": datetime.now(UTC).isoformat(),
+                "schema_version": MARKER_SCHEMA_VERSION,
+            })
+            self._atomic_write(marker_path, attempted_content)
+
             url = f"https://api.github.com/repos/{self.repo}/issues"
             headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {self.token}"}
             try:
@@ -443,7 +480,7 @@ class GitHubIssueExporter:
                 "provenance": review_record.get("provenance"),
                 "schema_version": MARKER_SCHEMA_VERSION,
             }
-            marker_path.write_text(json.dumps(marker, indent=2))
+            self._atomic_write(marker_path, json.dumps(marker, indent=2))
             return {"status": "created", "marker": marker}
         finally:
             lock.release()
