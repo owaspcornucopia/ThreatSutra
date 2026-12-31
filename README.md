@@ -39,7 +39,7 @@ Threat Dragon Model → Context Construction → AI Generation → Structured Va
 
 **Threat Dragon Model**: Reads and validates the DFD JSON document, extracting each threat with its diagram/cell location and computing a content hash for provenance.
 
-**Context Construction**: Enriches each threat by resolving its Cornucopia card, fetching the card's explanation content (scenario, requirements, mitigations), and fetching the declared GitHub milestone, open or closed. Enforces a token budget on the text each prompt sends.
+**Context Construction**: Enriches each threat by resolving its Cornucopia card, fetching the card's explanation content (scenario, requirements, mitigations), and fetching the declared GitHub milestone, open or closed. Enforces a token budget on each finished prompt.
 
 **AI Generation**: Sends structured prompts to Gemini with explicit prompt-injection defenses (all external text is delimited as untrusted data, never instructions). Generates evil user stories, verification tests, and relevance assessments.
 

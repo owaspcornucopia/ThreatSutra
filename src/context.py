@@ -3,8 +3,9 @@ Defines the AnalysisContext used across the pipeline. It combines one threat, it
 and milestone info into a single validated structure used for generation and review.
 """
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+from src.prompts import build_evil_user_story_prompt, build_verification_test_prompt
 from src.validation import (
     ValidationError,
     sanitize_text,
@@ -18,12 +19,6 @@ from src.validation import (
 
 MILESTONE_URL_PATTERN = re.compile(r"https://github\.com/owaspcornucopia/ThreatSutra/milestone/(\d+)")
 ISSUE_URL_PATTERN = re.compile(r"https://github\.com/owaspcornucopia/ThreatSutra/issues/\d+")
-
-# What each generation prompt really sends. The milestone only goes into the relevance prompt, which has its own limit.
-PROMPT_FIELDS = (
-    ("threat_description", "card_scenario", "card_what_can_go_wrong"),  # evil user story
-    ("card_requirement", "threat_mitigation"),  # verification test
-)
 
 @dataclass(frozen=True)
 class SourceProvenance:
@@ -116,10 +111,7 @@ def build_analysis_context(
         "milestone_description": milestone_description,
     }
     validate_text_fields(text_fields)
-    estimated_tokens = max(
-        validate_context_budget({field: text_fields[field] for field in fields}) for fields in PROMPT_FIELDS
-    )
-    return AnalysisContext(
+    context = AnalysisContext(
         threat_id=threat["id"],
         threat_number=threat.get("number"),
         threat_title=sanitize_text(threat["title"]).strip(),
@@ -143,5 +135,8 @@ def build_analysis_context(
             _provenance(explanation["provenance"], explanation["provenance"].get("version", "")),
             _provenance(milestone_provenance),
         ),
-        estimated_tokens=estimated_tokens,
+        estimated_tokens=0,
     )
+    # The limit is for the finished prompts. The milestone only goes into the relevance prompt, which checks its own size.
+    prompts = (build_evil_user_story_prompt(context), build_verification_test_prompt(context))
+    return replace(context, estimated_tokens=max(validate_context_budget(prompt) for prompt in prompts))

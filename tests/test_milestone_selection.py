@@ -4,8 +4,8 @@ import json
 import pytest
 from src.adapters.GitHubMilestoneClient import MAX_MILESTONE_DESCRIPTION_CHARS, GitHubMilestoneClient
 from src.context import build_analysis_context
-from src.prompts import build_relevance_prompt
-from src.validation import MAX_FIELD_LENGTH, ValidationError
+from src.prompts import build_evil_user_story_prompt, build_relevance_prompt
+from src.validation import CHARS_PER_TOKEN_ESTIMATE, MAX_CONTEXT_TOKENS, MAX_FIELD_LENGTH, ValidationError
 
 PROVENANCE = {"source_type": "x", "location": "x", "retrieved_at": "x", "content_hash": "x"}
 THREAT = {
@@ -83,6 +83,25 @@ def test_text_that_is_sent_still_counts_and_is_rejected_over_the_limit(field, wh
     (explanation if where == "explanation" else threat)[field] = "x" * 5_500
     with pytest.raises(ValidationError, match="over the 3000 token limit"):
         build(threat=threat, explanation=explanation)
+
+
+@pytest.mark.parametrize("texts", [
+    {"scenario": "s" * 4_500, "what_can_go_wrong": "w" * 4_400},  # fits only without the instructions around it
+    {"scenario": '"' * 4_500},  # every quote gets escaped, so it takes twice the space
+])
+def test_instructions_and_escaping_count_towards_the_limit(texts):
+    with pytest.raises(ValidationError, match="over the 3000 token limit"):
+        build(explanation={**EXPLANATION, **texts})
+
+
+def test_a_prompt_right_at_the_limit_passes_and_one_character_more_does_not():
+    free = MAX_CONTEXT_TOKENS * CHARS_PER_TOKEN_ESTIMATE - len(build_evil_user_story_prompt(build()))
+    threat = {**THREAT, "description": THREAT["description"] + "d" * 4_000}
+    explanation = {**EXPLANATION, "scenario": EXPLANATION["scenario"] + "s" * (free - 4_000)}
+    assert build(threat, explanation).estimated_tokens == MAX_CONTEXT_TOKENS
+    explanation["scenario"] += "s"
+    with pytest.raises(ValidationError, match="over the 3000 token limit"):
+        build(threat, explanation)
 
 
 def test_a_milestone_text_over_the_field_limit_is_cut_instead_of_stopping_the_run():
