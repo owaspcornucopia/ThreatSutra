@@ -17,7 +17,6 @@ from src.context import (
     AnalysisContext,
     build_analysis_context,
     extract_milestone_number,
-    select_milestone,
 )
 from src.prompts import PROMPT_TEMPLATE_VERSION, build_evil_user_story_prompt, build_verification_test_prompt
 from src.validation import (
@@ -162,9 +161,8 @@ def run_pipeline(reader=None,milestone_client=None,cornucopia_client=None,explan
     reader = reader or ThreatDragonReader()
     milestone_client = milestone_client or GitHubMilestoneClient(GITHUB_REPO)
     threat_source = reader.read_threat_source()
-    milestones = milestone_client.get_milestones()
     milestone_number = extract_milestone_number(threat_source["summary"]["description"])
-    selected_milestone = select_milestone(milestones, milestone_number)
+    selected_milestone = milestone_client.get_milestone(milestone_number)
     cornucopia_client = cornucopia_client or CornucopiaClient()
     explanation_client = explanation_client or CornucopiaExplanationClient()
     return [

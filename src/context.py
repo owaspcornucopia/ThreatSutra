@@ -12,11 +12,18 @@ from src.validation import (
     validate_context_budget,
     validate_explanation_sections,
     validate_milestone,
+    validate_text_fields,
     validate_threat,
 )
 
 MILESTONE_URL_PATTERN = re.compile(r"https://github\.com/owaspcornucopia/ThreatSutra/milestone/(\d+)")
 ISSUE_URL_PATTERN = re.compile(r"https://github\.com/owaspcornucopia/ThreatSutra/issues/\d+")
+
+# What each generation prompt really sends. The milestone only goes into the relevance prompt, which has its own limit.
+PROMPT_FIELDS = (
+    ("threat_description", "card_scenario", "card_what_can_go_wrong"),  # evil user story
+    ("card_requirement", "threat_mitigation"),  # verification test
+)
 
 @dataclass(frozen=True)
 class SourceProvenance:
@@ -108,7 +115,10 @@ def build_analysis_context(
         "milestone_title": milestone["title"],
         "milestone_description": milestone_description,
     }
-    estimated_tokens = validate_context_budget(text_fields)
+    validate_text_fields(text_fields)
+    estimated_tokens = max(
+        validate_context_budget({field: text_fields[field] for field in fields}) for fields in PROMPT_FIELDS
+    )
     return AnalysisContext(
         threat_id=threat["id"],
         threat_number=threat.get("number"),

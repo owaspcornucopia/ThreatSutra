@@ -7,16 +7,24 @@ project context during the ThreatSutra analysis pipeline.
 import hashlib
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from src.validation import validate_milestones
+from src.validation import validate_milestone, validate_milestones
 
 DEFAULT_TIMEOUT_SECONDS = 10
 RETRY_TOTAL = 3
 RETRY_BACKOFF_FACTOR = 0.5
 RETRY_STATUS_CODES = (429, 500, 502, 503, 504)
+MAX_MILESTONE_DESCRIPTION_CHARS = 3_000
+
+def _shorten_description(milestone):
+    """Cuts a long description. Only the relevance prompt uses it, so a long one should not stop the run."""
+    description = milestone.get("description") if isinstance(milestone, dict) else None
+    if not isinstance(description, str) or len(description) <= MAX_MILESTONE_DESCRIPTION_CHARS:
+        return milestone
+    return {**milestone, "description": description[:MAX_MILESTONE_DESCRIPTION_CHARS] + "... [truncated]"}
 
 class GitHubMilestoneClient:
     """Fetches validated milestones for one GitHub repository."""
@@ -59,15 +67,45 @@ class GitHubMilestoneClient:
         self._provenance = {
             "source_type": "github_milestones",
             "location": f"https://api.github.com/repos/{self.repo}/milestones?state={state}",
-            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+            "retrieved_at": datetime.now(UTC).isoformat(),
             "content_hash": hashlib.sha256(
                 json.dumps(milestones, sort_keys=True, ensure_ascii=False).encode("utf-8")
             ).hexdigest(),
         }
         return milestones
 
+    def get_milestone(self, number: int) -> dict:
+        """
+        Returns the one milestone the Threat Dragon model points at, open or closed. Only this milestone is validated,
+        so closing it or editing another milestone does not stop the pipeline.
+        """
+        url = f"https://api.github.com/repos/{self.repo}/milestones/{number}"
+        headers = {"Accept": "application/vnd.github+json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        try:
+            response = self.session.get(url, headers=headers, timeout=self.timeout)
+            response.raise_for_status()
+            payload = response.json()
+        except requests.RequestException as exc:
+            safe_msg = str(exc).replace(self.token, "***") if self.token else str(exc)
+            raise RuntimeError(f"Could not fetch GitHub milestone #{number} for '{self.repo}': {safe_msg}") from None
+        except ValueError as exc:
+            raise RuntimeError(f"GitHub milestone #{number} response for '{self.repo}' was not valid JSON.") from exc
+        milestone = _shorten_description(payload)
+        validate_milestone(milestone)
+        self._provenance = {
+            "source_type": "github_milestones",
+            "location": url,
+            "retrieved_at": datetime.now(UTC).isoformat(),
+            "content_hash": hashlib.sha256(
+                json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest(),
+        }
+        return milestone
+
     def get_provenance(self) -> dict:
-        """Returns provenance after get_milestones() has completed. Raises if called before get_milestones()."""
+        """Returns the provenance of the last fetch. Raises if nothing was fetched yet."""
         if self._provenance is None:
             raise RuntimeError("Milestone provenance is unavailable before fetching milestones.")
         return dict(self._provenance)    
