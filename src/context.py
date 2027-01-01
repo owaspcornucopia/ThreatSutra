@@ -3,8 +3,9 @@ Defines the AnalysisContext used across the pipeline. It combines one threat, it
 and milestone info into a single validated structure used for generation and review.
 """
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+from src.prompts import build_evil_user_story_prompt, build_verification_test_prompt
 from src.validation import (
     ValidationError,
     sanitize_text,
@@ -12,6 +13,7 @@ from src.validation import (
     validate_context_budget,
     validate_explanation_sections,
     validate_milestone,
+    validate_text_fields,
     validate_threat,
 )
 
@@ -108,8 +110,8 @@ def build_analysis_context(
         "milestone_title": milestone["title"],
         "milestone_description": milestone_description,
     }
-    estimated_tokens = validate_context_budget(text_fields)
-    return AnalysisContext(
+    validate_text_fields(text_fields)
+    context = AnalysisContext(
         threat_id=threat["id"],
         threat_number=threat.get("number"),
         threat_title=sanitize_text(threat["title"]).strip(),
@@ -133,5 +135,8 @@ def build_analysis_context(
             _provenance(explanation["provenance"], explanation["provenance"].get("version", "")),
             _provenance(milestone_provenance),
         ),
-        estimated_tokens=estimated_tokens,
+        estimated_tokens=0,
     )
+    # The limit is for the finished prompts. The milestone only goes into the relevance prompt, which checks its own size.
+    prompts = (build_evil_user_story_prompt(context), build_verification_test_prompt(context))
+    return replace(context, estimated_tokens=max(validate_context_budget(prompt) for prompt in prompts))

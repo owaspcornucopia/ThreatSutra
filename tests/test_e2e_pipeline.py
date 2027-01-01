@@ -41,9 +41,9 @@ class FakeReader:
 
 def _make_mock_clients():
     milestone_client = MagicMock()
-    milestone_client.get_milestones.return_value = [
-        {"number": 1, "title": "Phase 1", "description": "Phase.", "state": "open"}
-    ]
+    milestone_client.get_milestone.return_value = {
+        "number": 1, "title": "Phase 1", "description": "Phase.", "state": "open"
+    }
     milestone_client.get_provenance.return_value = {
         "source_type": "github_milestones",
         "location": "loc",

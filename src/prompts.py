@@ -2,9 +2,15 @@
     Keeping prompt text here (instead of inside orchestrator.py) means
    we can tweak wording without touching the logic that calls the AI.
 """
+from __future__ import annotations
+
 import json
-from src.context import AnalysisContext
+from typing import TYPE_CHECKING
+
 from src.validation import CHARS_PER_TOKEN_ESTIMATE, ValidationError
+
+if TYPE_CHECKING:
+    from src.context import AnalysisContext
 
 MAX_RELEVANCE_PROMPT_TOKENS = 3_000
 MAX_LINKED_ISSUES = 10

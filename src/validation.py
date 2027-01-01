@@ -207,16 +207,18 @@ def validate_explanation_sections(sections: dict) -> dict:
     _validate_total_length(total, "Cornucopia card explanation")
     return sections
 
-def validate_context_budget(text_fields: dict) -> int:
-    """
-    Validates every text value in the AnalysisContext and returns the estimated token count. 
-    Raises ValidationError if any field is invalid or the total exceeds the token limit.
-    """
+def validate_text_fields(text_fields: dict) -> None:
+    """Validates every text value in the AnalysisContext."""
     _require_mapping(text_fields, "AnalysisContext text fields")
-    total_characters = 0
     for field, value in text_fields.items():
-        total_characters += _validate_text(value, field, "AnalysisContext")
-    estimated_tokens = (total_characters + CHARS_PER_TOKEN_ESTIMATE - 1) // CHARS_PER_TOKEN_ESTIMATE
+        _validate_text(value, field, "AnalysisContext")
+
+def validate_context_budget(prompt: str) -> int:
+    """
+    Returns the estimated token count of one finished prompt, instructions included.
+    Raises ValidationError if it is over the token limit.
+    """
+    estimated_tokens = (len(prompt) + CHARS_PER_TOKEN_ESTIMATE - 1) // CHARS_PER_TOKEN_ESTIMATE
     if estimated_tokens > MAX_CONTEXT_TOKENS:
         _fail("AnalysisContext", f"estimated input is {estimated_tokens} tokens, over the {MAX_CONTEXT_TOKENS} token limit.")
     return estimated_tokens

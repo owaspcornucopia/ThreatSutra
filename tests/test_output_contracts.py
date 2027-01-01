@@ -283,9 +283,8 @@ def test_validate_cornucopia_response_with_invalid_card():
 def test_validate_context_budget_exceeds_token_limit():
     """Line 237: context with huge text exceeds MAX_CONTEXT_TOKENS."""
     # MAX_CONTEXT_TOKENS=3000, CHARS_PER_TOKEN_ESTIMATE=3, so 9001+ chars exceeds
-    huge_fields = {"field1": "a" * 5000, "field2": "b" * 5000}
     with pytest.raises(ValidationError, match="token limit"):
-        validate_context_budget(huge_fields)
+        validate_context_budget("a" * 9001)
 
 def test_validate_relevance_explanation_too_long():
     """Line 302: explanation exceeds MAX_FIELD_LENGTH."""
