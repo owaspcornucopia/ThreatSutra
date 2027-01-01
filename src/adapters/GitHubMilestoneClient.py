@@ -7,7 +7,7 @@ project context during the ThreatSutra analysis pipeline.
 import hashlib
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -59,7 +59,7 @@ class GitHubMilestoneClient:
         self._provenance = {
             "source_type": "github_milestones",
             "location": f"https://api.github.com/repos/{self.repo}/milestones?state={state}",
-            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+            "retrieved_at": datetime.now(UTC).isoformat(),
             "content_hash": hashlib.sha256(
                 json.dumps(milestones, sort_keys=True, ensure_ascii=False).encode("utf-8")
             ).hexdigest(),

@@ -11,7 +11,7 @@ and returns clean structured data (not raw Markdown).
 """
 import hashlib
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from urllib.parse import quote
 import requests
 from requests.adapters import HTTPAdapter
@@ -146,7 +146,7 @@ class CornucopiaExplanationClient:
             "provenance": {
                 "source_type": "cornucopia_explanation",
                 "location": url,
-                "retrieved_at": datetime.now(timezone.utc).isoformat(),
+                "retrieved_at": datetime.now(UTC).isoformat(),
                 "content_hash": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
                 "version": PINNED_COMMIT_SHA,
                 "source_heading": "What are we going to do about it?",

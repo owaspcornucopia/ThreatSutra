@@ -7,7 +7,7 @@ threat information for use throughout the ThreatSutra pipeline.
 import hashlib
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from src.validation import validate_threat, validate_threat_dragon_document
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
@@ -64,7 +64,7 @@ class ThreatDragonReader:        #Reads validated threat records out of a Threat
             "provenance": {
                 "source_type": "threat_dragon",
                 "location": os.path.abspath(self.path),
-                "retrieved_at": datetime.now(timezone.utc).isoformat(),
+                "retrieved_at": datetime.now(UTC).isoformat(),
                 "content_hash": hashlib.sha256(raw_bytes).hexdigest(),
             },
         }

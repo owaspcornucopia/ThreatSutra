@@ -3,7 +3,7 @@ Proves that the stages are correctly wired together from DFD input through
 review record and export, with no network access."""
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from unittest.mock import MagicMock
 import pytest
 import requests
@@ -172,7 +172,7 @@ def test_e2e_rejected_artifact_not_exported(tmp_path, monkeypatch):
     )
     context = contexts[0]
     review_record = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "decision": "reject",
         "artifact_type": "evil_user_story",
         "text": "As an attacker, I want to inject code, so that I steal data.",
@@ -230,7 +230,7 @@ def test_e2e_duplicate_export_returns_already_exported(tmp_path, monkeypatch):
     )
     context = contexts[0]
     review_record = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "decision": "approve",
         "artifact_type": "evil_user_story",
         "text": "As an attacker, I want to inject code, so that I steal data.",
